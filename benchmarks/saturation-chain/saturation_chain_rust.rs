@@ -57,3 +57,5 @@ fn main() {
         }
     }
 }
+
+// Trigger a fresh three-language GitHub Actions comparison run.
