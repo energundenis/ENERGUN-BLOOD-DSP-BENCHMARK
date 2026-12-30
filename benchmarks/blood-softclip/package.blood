@@ -1,0 +1,4 @@
+Package {
+    name: "energun_softclip_bench"
+    entry: "bench.main"
+}
