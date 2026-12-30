@@ -71,6 +71,10 @@ jobs:
           ./build/saturation-blood > results/blood.csv
           ./build/saturation-rust > results/rust.csv
 
+      - name: Measure executable sizes
+        run: |
+          stat -c '%n,%s' build/saturation-cpp build/saturation-blood build/saturation-rust > results/binary-size.csv
+
       - name: Validate results and write summary
         run: |
           python3 - <<'PY'
