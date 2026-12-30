@@ -1,0 +1,4 @@
+Package {
+    name: "energun_saturation_chain_bench"
+    entry: "bench.main"
+}
