@@ -1,4 +1,4 @@
-name: Blood saturation chain benchmark
+name: DSP Saturation Chain benchmark
 
 on:
   push:
@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   saturation-chain-linux-x86_64:
-    name: Three-Stage Saturation Chain — Blood vs C++
+    name: Saturation Chain — Blood vs C++ vs Rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -30,6 +30,9 @@ jobs:
         with:
           version: "0.0.28"
 
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install C++ compiler
         run: |
           sudo apt-get update
@@ -38,6 +41,7 @@ jobs:
       - name: Show toolchain
         run: |
           blood --version
+          rustc --version
           clang++ --version
           uname -a
           lscpu
@@ -53,14 +57,19 @@ jobs:
         run: |
           mkdir -p build results
           clang++ -std=c++20 -O3 -march=x86-64-v3 -ffp-contract=off \
-            benchmarks/saturation-chain/saturation_chain_cpp.cpp \
-            -o build/saturation-cpp
+            benchmarks/saturation-chain/saturation_chain_cpp.cpp -o build/saturation-cpp
 
-      - name: Run both implementations
+      - name: Build Rust reference
+        run: |
+          rustc --edition=2021 -C opt-level=3 -C target-cpu=x86-64-v3 -C target-feature=-fma \
+            benchmarks/saturation-chain/saturation_chain_rust.rs -o build/saturation-rust
+
+      - name: Run implementations
         run: |
           set -euo pipefail
           ./build/saturation-cpp > results/cpp.csv
           ./build/saturation-blood > results/blood.csv
+          ./build/saturation-rust > results/rust.csv
 
       - name: Validate results and write summary
         run: |
@@ -69,68 +78,65 @@ jobs:
           from pathlib import Path
 
           def read(path):
-              with open(path, newline="") as f:
-                  return list(csv.DictReader(f))
-
-          cpp = read("results/cpp.csv")
-          blood = read("results/blood.csv")
-          expected = 18
-          if len(cpp) != expected or len(blood) != expected:
-              raise SystemExit(f"Expected {expected} measured rows per implementation; got C++={len(cpp)}, Blood={len(blood)}")
-
-          def grouped(rows):
+              with open(path, newline="") as f: return list(csv.DictReader(f))
+          rows = {name: read(f"results/{name}.csv") for name in ("cpp", "blood", "rust")}
+          if any(len(v) != 18 for v in rows.values()):
+              raise SystemExit("Expected 18 measured rows per implementation")
+          def grouped(data):
               out = {}
-              for row in rows:
-                  out.setdefault(int(row["factor"]), []).append(row)
+              for row in data: out.setdefault(int(row["factor"]), []).append(row)
               return out
-
-          c_groups, b_groups = grouped(cpp), grouped(blood)
+          groups = {name: grouped(data) for name, data in rows.items()}
           lines = [
-              "## Three-Stage Saturation Chain: Blood vs C++",
-              "",
+              "## Three-Stage Saturation Chain: Blood vs C++ vs Rust", "",
               "- **Workload:** 262,144 mono samples; three serial cubic saturators; linear interpolation and box decimation.",
-              "- **Oversampling factors:** 4x and 8x.",
-              "- **Rounds:** 9 measured rounds per factor and implementation, after 2 warm-ups per factor.",
+              "- **Oversampling factors:** 4x and 8x; 2 warm-ups and 9 measured rounds per factor.",
           ]
           for factor in (4, 8):
-              c, b = c_groups[factor], b_groups[factor]
-              if len(c) != 9 or len(b) != 9:
-                  raise SystemExit(f"Factor {factor}x does not have nine rounds per implementation")
-              for cr, br in zip(c, b):
-                  if not math.isclose(float(cr["checksum"]), float(br["checksum"]), rel_tol=1e-12, abs_tol=1e-9):
-                      raise SystemExit(f"Checksum mismatch at {factor}x, round {cr['round']}")
-              cm = statistics.median(float(x["ns_per_sample"]) for x in c)
-              bm = statistics.median(float(x["ns_per_sample"]) for x in b)
-              lines += [
-                  "",
-                  f"### {factor}x oversampling",
-                  f"- C++ median: **{cm:.3f} ns/input sample**",
-                  f"- Blood median: **{bm:.3f} ns/input sample**",
-                  f"- Blood / C++: **{bm/cm:.3f}x** (lower is faster)",
-                  "- Correctness: **PASS** — paired checksums match within tolerance.",
-              ]
-          lines += [
-              "",
-              "This is a compute microbenchmark on a shared GitHub-hosted Linux runner. The simple interpolation/box-decimation stage is not a production oversampling filter and this result is not an MPC real-time performance claim.",
-          ]
+              for name in rows:
+                  if len(groups[name][factor]) != 9:
+                      raise SystemExit(f"{name} factor {factor}x expected nine rounds")
+              reference = groups["cpp"][factor]
+              for name in ("blood", "rust"):
+                  for cr, rr in zip(reference, groups[name][factor]):
+                      if not math.isclose(float(cr["checksum"]), float(rr["checksum"]),
+                                          rel_tol=1e-12, abs_tol=1e-9):
+                          raise SystemExit(f"Checksum mismatch: C++ vs {name}, {factor}x, round {cr['round']}")
+              med = {name: statistics.median(float(x["ns_per_sample"]) for x in groups[name][factor])
+                     for name in rows}
+              lines += ["", f"### {factor}x oversampling"]
+              for name in ("cpp", "blood", "rust"):
+                  lines.append(f"- **{name.upper()} median:** {med[name]:.3f} ns/input sample.")
+              for name in ("blood", "rust"):
+                  lines.append(f"- **{name.upper()} / C++:** {med[name]/med['cpp']:.3f}x (lower is faster).")
+              lines.append("- **Correctness:** PASS — checksums match.")
+          sizes = {}
+          for line in Path("results/binary-size.csv").read_text().splitlines():
+              name, size = line.rsplit(",", 1)
+              sizes[Path(name).name] = int(size)
+          for name in ("cpp", "blood", "rust"):
+              exe = f"saturation-{name}"
+              lines.append(f"- **{name.upper()} executable:** {sizes[exe]:,} bytes.")
+          lines += ["", "Build settings: C++ Clang -O3 -march=x86-64-v3 -ffp-contract=off; Rust rustc stable -C opt-level=3 -C target-cpu=x86-64-v3 -C target-feature=-fma; Blood 0.0.28 --opt 3.",
+                    "", "This is a compute microbenchmark on a shared GitHub-hosted Linux runner. Linear interpolation plus box decimation is not a production oversampling filter and does not establish MPC real-time performance."]
           summary = "\n".join(lines)
           print(summary)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write(summary + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f: f.write(summary + "\n")
           Path("results/summary.md").write_text(summary + "\n")
           PY
 
       - name: Measure executable sizes
         run: |
-          stat -c '%n,%s' build/saturation-cpp build/saturation-blood > results/binary-size.csv
+          stat -c '%n,%s' build/saturation-cpp build/saturation-blood build/saturation-rust > results/binary-size.csv
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4
         with:
-          name: energun-blood-saturation-chain-results
+          name: energun-three-language-saturation-chain-results
           path: |
             results/
             build/saturation-cpp
             build/saturation-blood
+            build/saturation-rust
           if-no-files-found: error
           retention-days: 30
