@@ -61,3 +61,5 @@ fn main() {
 // Trigger a fresh three-language GitHub Actions comparison run.
 
 // Re-run after workflow measurement-order fix.
+
+// Trigger rerun with corrected artifact metadata ordering.
