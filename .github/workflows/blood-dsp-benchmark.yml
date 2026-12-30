@@ -1,4 +1,4 @@
-name: Blood DSP benchmark
+name: DSP Soft Clipper benchmark
 
 on:
   push:
@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   softclip-linux-x86_64:
-    name: Soft Clipper — Blood vs C++
+    name: Soft Clipper — Blood vs C++ vs Rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -30,6 +30,9 @@ jobs:
         with:
           version: "0.0.28"
 
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install C++ compiler
         run: |
           sudo apt-get update
@@ -38,6 +41,7 @@ jobs:
       - name: Show toolchain
         run: |
           blood --version
+          rustc --version
           clang++ --version
           uname -a
           lscpu
@@ -53,26 +57,26 @@ jobs:
         run: |
           mkdir -p build results
           clang++ -std=c++20 -O3 -march=x86-64-v3 -ffp-contract=off \
-            benchmarks/blood-softclip/softclip_cpp.cpp \
-            -o build/softclip-cpp
+            benchmarks/blood-softclip/softclip_cpp.cpp -o build/softclip-cpp
 
-      - name: Run interleaved benchmark rounds
-        shell: bash
+      - name: Build Rust reference
+        run: |
+          rustc --edition=2021 -C opt-level=3 -C target-cpu=x86-64-v3 -C target-feature=-fma \
+            benchmarks/blood-softclip/softclip_rust.rs -o build/softclip-rust
+
+      - name: Run implementations
         run: |
           set -euo pipefail
-          mkdir -p results
-          echo "language,round,elapsed_ns,ns_per_sample,checksum" > results/cpp.csv
-          echo "language,round,elapsed_ns,ns_per_sample,checksum" > results/blood.csv
-          # Each executable already performs nine measured rounds internally.
-          # Run each once; the header is removed before appending its nine data rows.
-          ./build/softclip-cpp | tail -n +2 >> results/cpp.csv
-          ./build/softclip-blood | tail -n +2 >> results/blood.csv
+          ./build/softclip-cpp > results/cpp.csv
+          ./build/softclip-blood > results/blood.csv
+          ./build/softclip-rust > results/rust.csv
 
-      - name: Measure binary size and peak RSS
+      - name: Measure binary sizes and peak RSS
         run: |
-          stat -c '%n,%s' build/softclip-cpp build/softclip-blood > results/binary-size.csv
+          stat -c '%n,%s' build/softclip-cpp build/softclip-blood build/softclip-rust > results/binary-size.csv
           /usr/bin/time -f '%M' -o results/cpp-maxrss-kb ./build/softclip-cpp > /dev/null
           /usr/bin/time -f '%M' -o results/blood-maxrss-kb ./build/softclip-blood > /dev/null
+          /usr/bin/time -f '%M' -o results/rust-maxrss-kb ./build/softclip-rust > /dev/null
 
       - name: Validate checksums and write comparison summary
         run: |
@@ -84,58 +88,52 @@ jobs:
               with open(path, newline="") as f:
                   return list(csv.DictReader(f))
 
-          cpp = read("results/cpp.csv")
-          blood = read("results/blood.csv")
-          if len(cpp) != 9 or len(blood) != 9:
+          rows = {name: read(f"results/{name}.csv") for name in ("cpp", "blood", "rust")}
+          if any(len(v) != 9 for v in rows.values()):
               raise SystemExit("Expected nine measured rounds per implementation")
+          med = {name: statistics.median(float(x["ns_per_sample"]) for x in data)
+                 for name, data in rows.items()}
+          checks = {name: [float(x["checksum"]) for x in data] for name, data in rows.items()}
+          for a, b in (("cpp", "blood"), ("cpp", "rust"), ("blood", "rust")):
+              if not all(math.isclose(x, y, rel_tol=1e-12, abs_tol=1e-9)
+                         for x, y in zip(checks[a], checks[b])):
+                  raise SystemExit(f"Checksum mismatch: {a} vs {b}")
 
-          c_ns = [float(x["ns_per_sample"]) for x in cpp]
-          b_ns = [float(x["ns_per_sample"]) for x in blood]
-          c_sum = [float(x["checksum"]) for x in cpp]
-          b_sum = [float(x["checksum"]) for x in blood]
-          if not all(math.isclose(x, y, rel_tol=1e-12, abs_tol=1e-9) for x, y in zip(c_sum, b_sum)):
-              raise SystemExit("C++ and Blood checksums differ; implementations are not equivalent")
-
-          c_med = statistics.median(c_ns)
-          b_med = statistics.median(b_ns)
-          ratio = b_med / c_med
           sizes = {}
           for line in Path("results/binary-size.csv").read_text().splitlines():
               name, size = line.rsplit(",", 1)
               sizes[Path(name).name] = int(size)
-          c_rss = int(Path("results/cpp-maxrss-kb").read_text().strip())
-          b_rss = int(Path("results/blood-maxrss-kb").read_text().strip())
-
+          rss = {name: int(Path(f"results/{name}-maxrss-kb").read_text().strip())
+                 for name in rows}
           lines = [
-              "## ENERGUN Soft Clipper: Blood vs C++",
-              "",
-              "- **Correctness:** PASS — checksums match within 1e-12 relative tolerance.",
-              "- **Samples per pass:** 1,000,000 mono samples; same deterministic input.",
-              f"- **Measured rounds:** {len(cpp)} per language, after 2 warm-up passes per process.",
-              f"- **C++ median:** {c_med:.6f} ns/sample.",
-              f"- **Blood median:** {b_med:.6f} ns/sample.",
-              f"- **Blood / C++ time:** {ratio:.3f}x (lower is faster).",
-              f"- **C++ executable:** {sizes['softclip-cpp']:,} bytes.",
-              f"- **Blood executable:** {sizes['softclip-blood']:,} bytes.",
-              f"- **C++ peak RSS:** {c_rss:,} KiB.",
-              f"- **Blood peak RSS:** {b_rss:,} KiB.",
-              "",
-              "This is a first-pass microbenchmark on a shared GitHub-hosted runner, not a real-time MPC performance claim. Executable sizes include linked runtime code. Peak RSS includes the process and its input buffer.",
+              "## ENERGUN Soft Clipper: Blood vs C++ vs Rust", "",
+              "- **Correctness:** PASS — all pairwise checksums match within 1e-12 relative / 1e-9 absolute tolerance.",
+              "- **Workload:** 1,000,000 deterministic mono samples; cubic soft clipper.",
+              "- **Measured rounds:** 9 per implementation after 2 warm-ups.",
           ]
+          for name in ("cpp", "blood", "rust"):
+              lines.append(f"- **{name.upper()} median:** {med[name]:.6f} ns/sample.")
+          for name in ("blood", "rust"):
+              lines.append(f"- **{name.upper()} / C++ time:** {med[name]/med['cpp']:.3f}x (lower is faster).")
+          for name in ("cpp", "blood", "rust"):
+              exe = f"softclip-{name}"
+              lines.append(f"- **{name.upper()} executable:** {sizes[exe]:,} bytes; peak RSS {rss[name]:,} KiB.")
+          lines += ["", "Build settings: C++ Clang -O3 -march=x86-64-v3 -ffp-contract=off; Rust rustc stable -C opt-level=3 -C target-cpu=x86-64-v3 -C target-feature=-fma; Blood 0.0.28 --opt 3.",
+                    "", "Shared GitHub-hosted runner microbenchmark; not a real-time MPC performance claim. Executable sizes include linked runtime code."]
           summary = "\n".join(lines)
           print(summary)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write(summary + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f: f.write(summary + "\n")
           Path("results/summary.md").write_text(summary + "\n")
           PY
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4
         with:
-          name: energun-blood-softclip-results
+          name: energun-three-language-softclip-results
           path: |
             results/
             build/softclip-cpp
             build/softclip-blood
+            build/softclip-rust
           if-no-files-found: error
           retention-days: 30
