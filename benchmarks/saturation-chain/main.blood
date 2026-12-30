@@ -55,12 +55,12 @@ pub fn main() -> u8
     fails { std.sys.IoError }
 {
     let samples = make_input(SAMPLES)
+    std.sys.Stdio.write_out("language,factor,round,elapsed_ns,ns_per_sample,checksum\n")?
     for factor in [4u64, 8u64] {
         for _i in 0..WARMUPS {
             let warm = process(samples.view_of(), factor)
             warm.black_box()
         }
-        std.sys.Stdio.write_out("language,factor,round,elapsed_ns,ns_per_sample,checksum\n")?
         for round in 0..ROUNDS {
             let start: u64 = std.perf.now_ns()
             let checksum: f64 = process(samples.view_of(), factor)
