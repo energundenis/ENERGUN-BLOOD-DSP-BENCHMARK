@@ -63,10 +63,10 @@ jobs:
           mkdir -p results
           echo "language,round,elapsed_ns,ns_per_sample,checksum" > results/cpp.csv
           echo "language,round,elapsed_ns,ns_per_sample,checksum" > results/blood.csv
-          for run in 1 2 3 4 5 6 7 8 9; do
-            ./build/softclip-cpp | tail -n +2 >> results/cpp.csv
-            ./build/softclip-blood | tail -n +2 >> results/blood.csv
-          done
+          # Each executable already performs nine measured rounds internally.
+          # Run each once; the header is removed before appending its nine data rows.
+          ./build/softclip-cpp | tail -n +2 >> results/cpp.csv
+          ./build/softclip-blood | tail -n +2 >> results/blood.csv
 
       - name: Measure binary size and peak RSS
         run: |
