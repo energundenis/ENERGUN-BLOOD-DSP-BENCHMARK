@@ -38,3 +38,5 @@ fn main() {
         println!("rust,{round},{elapsed},{:.9},{:.17}", elapsed as f64 / SAMPLES as f64, checksum);
     }
 }
+
+// Trigger a fresh three-language GitHub Actions comparison run.
