@@ -1,0 +1,136 @@
+name: Blood saturation chain benchmark
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "benchmarks/saturation-chain/**"
+      - ".github/workflows/saturation-chain-benchmark.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "benchmarks/saturation-chain/**"
+      - ".github/workflows/saturation-chain-benchmark.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  saturation-chain-linux-x86_64:
+    name: Three-Stage Saturation Chain — Blood vs C++
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout benchmark
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.28
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+        with:
+          version: "0.0.28"
+
+      - name: Install C++ compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Show toolchain
+        run: |
+          blood --version
+          clang++ --version
+          uname -a
+          lscpu
+
+      - name: Check and build Blood implementation
+        working-directory: benchmarks/saturation-chain
+        run: |
+          blood check
+          mkdir -p ../../build
+          blood build bench.main --opt 3 -o ../../build/saturation-blood
+
+      - name: Build C++ reference
+        run: |
+          mkdir -p build results
+          clang++ -std=c++20 -O3 -march=x86-64-v3 -ffp-contract=off \
+            benchmarks/saturation-chain/saturation_chain_cpp.cpp \
+            -o build/saturation-cpp
+
+      - name: Run both implementations
+        run: |
+          set -euo pipefail
+          ./build/saturation-cpp > results/cpp.csv
+          ./build/saturation-blood > results/blood.csv
+
+      - name: Validate results and write summary
+        run: |
+          python3 - <<'PY'
+          import csv, math, os, statistics
+          from pathlib import Path
+
+          def read(path):
+              with open(path, newline="") as f:
+                  return list(csv.DictReader(f))
+
+          cpp = read("results/cpp.csv")
+          blood = read("results/blood.csv")
+          expected = 18
+          if len(cpp) != expected or len(blood) != expected:
+              raise SystemExit(f"Expected {expected} measured rows per implementation; got C++={len(cpp)}, Blood={len(blood)}")
+
+          def grouped(rows):
+              out = {}
+              for row in rows:
+                  out.setdefault(int(row["factor"]), []).append(row)
+              return out
+
+          c_groups, b_groups = grouped(cpp), grouped(blood)
+          lines = [
+              "## Three-Stage Saturation Chain: Blood vs C++",
+              "",
+              "- **Workload:** 262,144 mono samples; three serial cubic saturators; linear interpolation and box decimation.",
+              "- **Oversampling factors:** 4x and 8x.",
+              "- **Rounds:** 9 measured rounds per factor and implementation, after 2 warm-ups per factor.",
+          ]
+          for factor in (4, 8):
+              c, b = c_groups[factor], b_groups[factor]
+              if len(c) != 9 or len(b) != 9:
+                  raise SystemExit(f"Factor {factor}x does not have nine rounds per implementation")
+              for cr, br in zip(c, b):
+                  if not math.isclose(float(cr["checksum"]), float(br["checksum"]), rel_tol=1e-12, abs_tol=1e-9):
+                      raise SystemExit(f"Checksum mismatch at {factor}x, round {cr['round']}")
+              cm = statistics.median(float(x["ns_per_sample"]) for x in c)
+              bm = statistics.median(float(x["ns_per_sample"]) for x in b)
+              lines += [
+                  "",
+                  f"### {factor}x oversampling",
+                  f"- C++ median: **{cm:.3f} ns/input sample**",
+                  f"- Blood median: **{bm:.3f} ns/input sample**",
+                  f"- Blood / C++: **{bm/cm:.3f}x** (lower is faster)",
+                  "- Correctness: **PASS** — paired checksums match within tolerance.",
+              ]
+          lines += [
+              "",
+              "This is a compute microbenchmark on a shared GitHub-hosted Linux runner. The simple interpolation/box-decimation stage is not a production oversampling filter and this result is not an MPC real-time performance claim.",
+          ]
+          summary = "\n".join(lines)
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary + "\n")
+          Path("results/summary.md").write_text(summary + "\n")
+          PY
+
+      - name: Measure executable sizes
+        run: |
+          stat -c '%n,%s' build/saturation-cpp build/saturation-blood > results/binary-size.csv
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: energun-blood-saturation-chain-results
+          path: |
+            results/
+            build/saturation-cpp
+            build/saturation-blood
+          if-no-files-found: error
+          retention-days: 30
