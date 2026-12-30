@@ -1,0 +1,141 @@
+name: Blood DSP benchmark
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "benchmarks/blood-softclip/**"
+      - ".github/workflows/blood-dsp-benchmark.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "benchmarks/blood-softclip/**"
+      - ".github/workflows/blood-dsp-benchmark.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  softclip-linux-x86_64:
+    name: Soft Clipper — Blood vs C++
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout benchmark
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.28
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+        with:
+          version: "0.0.28"
+
+      - name: Install C++ compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Show toolchain
+        run: |
+          blood --version
+          clang++ --version
+          uname -a
+          lscpu
+
+      - name: Check and build Blood implementation
+        working-directory: benchmarks/blood-softclip
+        run: |
+          blood check
+          mkdir -p ../../build
+          blood build bench.main --opt 3 -o ../../build/softclip-blood
+
+      - name: Build C++ reference
+        run: |
+          mkdir -p build results
+          clang++ -std=c++20 -O3 -march=x86-64-v3 -ffp-contract=off \
+            benchmarks/blood-softclip/softclip_cpp.cpp \
+            -o build/softclip-cpp
+
+      - name: Run interleaved benchmark rounds
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          echo "language,round,elapsed_ns,ns_per_sample,checksum" > results/cpp.csv
+          echo "language,round,elapsed_ns,ns_per_sample,checksum" > results/blood.csv
+          for run in 1 2 3 4 5 6 7 8 9; do
+            ./build/softclip-cpp | tail -n +2 >> results/cpp.csv
+            ./build/softclip-blood | tail -n +2 >> results/blood.csv
+          done
+
+      - name: Measure binary size and peak RSS
+        run: |
+          stat -c '%n,%s' build/softclip-cpp build/softclip-blood > results/binary-size.csv
+          /usr/bin/time -f '%M' -o results/cpp-maxrss-kb ./build/softclip-cpp > /dev/null
+          /usr/bin/time -f '%M' -o results/blood-maxrss-kb ./build/softclip-blood > /dev/null
+
+      - name: Validate checksums and write comparison summary
+        run: |
+          python3 - <<'PY'
+          import csv, math, os, statistics
+          from pathlib import Path
+
+          def read(path):
+              with open(path, newline="") as f:
+                  return list(csv.DictReader(f))
+
+          cpp = read("results/cpp.csv")
+          blood = read("results/blood.csv")
+          if len(cpp) != 9 or len(blood) != 9:
+              raise SystemExit("Expected nine measured rounds per implementation")
+
+          c_ns = [float(x["ns_per_sample"]) for x in cpp]
+          b_ns = [float(x["ns_per_sample"]) for x in blood]
+          c_sum = [float(x["checksum"]) for x in cpp]
+          b_sum = [float(x["checksum"]) for x in blood]
+          if not all(math.isclose(x, y, rel_tol=1e-12, abs_tol=1e-9) for x, y in zip(c_sum, b_sum)):
+              raise SystemExit("C++ and Blood checksums differ; implementations are not equivalent")
+
+          c_med = statistics.median(c_ns)
+          b_med = statistics.median(b_ns)
+          ratio = b_med / c_med
+          sizes = {}
+          for line in Path("results/binary-size.csv").read_text().splitlines():
+              name, size = line.rsplit(",", 1)
+              sizes[Path(name).name] = int(size)
+          c_rss = int(Path("results/cpp-maxrss-kb").read_text().strip())
+          b_rss = int(Path("results/blood-maxrss-kb").read_text().strip())
+
+          lines = [
+              "## ENERGUN Soft Clipper: Blood vs C++",
+              "",
+              "- **Correctness:** PASS — checksums match within 1e-12 relative tolerance.",
+              "- **Samples per pass:** 1,000,000 mono samples; same deterministic input.",
+              f"- **Measured rounds:** {len(cpp)} per language, after 2 warm-up passes per process.",
+              f"- **C++ median:** {c_med:.6f} ns/sample.",
+              f"- **Blood median:** {b_med:.6f} ns/sample.",
+              f"- **Blood / C++ time:** {ratio:.3f}x (lower is faster).",
+              f"- **C++ executable:** {sizes['softclip-cpp']:,} bytes.",
+              f"- **Blood executable:** {sizes['softclip-blood']:,} bytes.",
+              f"- **C++ peak RSS:** {c_rss:,} KiB.",
+              f"- **Blood peak RSS:** {b_rss:,} KiB.",
+              "",
+              "This is a first-pass microbenchmark on a shared GitHub-hosted runner, not a real-time MPC performance claim. Executable sizes include linked runtime code. Peak RSS includes the process and its input buffer.",
+          ]
+          summary = "\n".join(lines)
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary + "\n")
+          Path("results/summary.md").write_text(summary + "\n")
+          PY
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: energun-blood-softclip-results
+          path: |
+            results/
+            build/softclip-cpp
+            build/softclip-blood
+          if-no-files-found: error
+          retention-days: 30
